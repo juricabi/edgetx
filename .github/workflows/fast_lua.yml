@@ -150,9 +150,6 @@ jobs:
             within one refresh of the V12's 74 Hz panel: Lua tools reach 50 fps (before, every
             frame took two refreshes: 37-42 fps). V12 and PA01: no more transfers dropped a few
             times a second (a clock read with interrupts off looked like a timeout)
-          - a fix for #7939 (in 3.0.0-rc1: the timer widget's minus sign):
-            at power-up or after a model change, a band of old pixels could cut through a
-            widget's text until it next changed
           - firmware for the RadioMaster GX10 and the Jumper T18 H7 too, untested so far
 
           With no tool open the radio runs like stock 3.0.0-rc1 (the V12's and PA01's background
