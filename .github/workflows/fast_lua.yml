@@ -1,0 +1,177 @@
+---
+name: Build fast Lua tools firmware
+# Color radio firmware from this branch (fast-lua-3.0-rc1): EdgeTX 3.0.0-rc1 plus faster Lua tools.
+# Every push that changes the firmware rebuilds it and replaces the "fast-lua-3.0-rc1" prerelease.
+# The fast-lua-20ms branch (EdgeTX main) and its prerelease are separate and untouched.
+on:
+  push:
+    branches:
+      - 'fast-lua-3.0-rc1'
+    paths:
+      - '.github/workflows/fast_lua.yml'
+      - 'cmake/**'
+      - 'radio/**'
+      - 'tools/build-gh.sh'
+      - 'tools/build-common.sh'
+      - '.gitmodules'
+      - 'CMakeLists.txt'
+  workflow_dispatch:
+
+concurrency:
+  group: fast-lua-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build firmware
+    runs-on: ubuntu-latest
+    strategy:
+      # every radio builds even when one fails (all the errors in one run)
+      fail-fast: false
+      matrix:
+        # color radios only: the change is for color screens
+        target:
+          - nv14;el18;nb4p
+          - pl18;pl18ev;pl18u
+          - pa01
+          - t15;t16;t18;t22
+          - tx16s;f16;v16
+          - tx16smk3
+          - x10;x10express
+          - x12s
+          - st16
+          - c14
+          - tx15;gx15
+          - gx10
+          - t15pro
+          - t15h7
+          - t18h7
+          - h17
+          - v12
+          - v15
+    container:
+      image: ghcr.io/edgetx/edgetx-dev:latest
+      volumes:
+        - ${{ github.workspace }}:/src
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Build firmware ${{ matrix.target }}
+        env:
+          FLAVOR: ${{ matrix.target }}
+          EDGETX_VERSION_SUFFIX: fastlua
+          CMAKE_BUILD_PARALLEL_LEVEL: 4
+        run: ./tools/build-gh.sh
+
+      - name: Package firmware ${{ matrix.target }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: edgetx-firmware-fastlua-${{ matrix.target }}
+          path: |
+            fw.json
+            LICENSE
+            *.bin
+            *.uf2
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy prerelease
+    # only this branch replaces its prerelease
+    if: github.ref == 'refs/heads/fast-lua-3.0-rc1'
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: edgetx-firmware-fastlua-*
+          path: edgetx-firmware-fastlua
+          merge-multiple: true
+
+      - name: Zip release file
+        run: |
+          name=edgetx-3.0.0-rc1-fastlua-${GITHUB_SHA::8}.zip
+          (cd edgetx-firmware-fastlua && zip -qq -r "../$name" .)
+          echo "release_filename=$name" >> "$GITHUB_ENV"
+          echo "build_date=$(date -u +'%Y-%m-%d %H:%M:%S UTC')" >> "$GITHUB_ENV"
+
+      - name: Deploy prerelease
+        # In place, so that the release and its link never go away: the new zip goes up before
+        # the old one is removed, and a failed step leaves the last build where it was.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'EOF'
+          ## Fast Lua tools: color radio firmware
+
+          Made for [StickTime](https://github.com/juricabi/sticktime), the FPV sim that runs
+          on your radio, but every Lua tool gets faster. In the zip, flash the file named after
+          your radio the usual way (bootloader or EdgeTX Buddy).
+
+          EdgeTX **3.0.0-rc1** (the first release candidate of EdgeTX 3.0, 29 November 2026) plus
+          faster Lua tools (SYS > Tools), from branch `fast-lua-3.0-rc1`. The same changes on EdgeTX
+          `main` are the `fast-lua-20ms` prerelease:
+
+          - while a Lua tool is open, the UI loop runs every 20 ms instead of 50 ms and each
+            frame goes to the screen as soon as the tool has drawn it
+          - a full screen tool's frames go straight to the display instead of being
+            copied into LVGL's frame buffers first: three frames in turn (one on the display,
+            one waiting for the display's next refresh, one being drawn), so on most radios the
+            tool doesn't wait for the display either. On the radios with a screen mounted upside down
+            (TX16S, T16, X10, X10 Express, H17, older F16) the frame is turned around straight
+            into the display's buffer, one pass instead of three. EdgeTX's own screens (a
+            dialog, a message, an error) take over the display whenever they need it
+          - large fills (`lcd.clear()`, big rectangles) go through DMA2D instead of
+            the CPU
+          - the tool's solid lines, rectangles and filled triangles go straight into its
+            canvas instead of through one LVGL canvas call each, and the H7 radios no longer
+            flush the whole data cache on every lcd.drawLine
+          - the tool's solid lines are drawn by stepping through the frame (two to three
+            times less work per pixel), filled triangles walk only the rows on the screen,
+            and the numbers a tool hands to the `lcd` functions become whole pixels without a
+            library call (most of the gain on the STM32F429 radios). Every pixel is the same
+            as before: checked against the old code on millions of random lines and
+            triangles, and on every possible number for the rounding
+          - the tool gets `TOOL_RUN_US` and `TOOL_SHOW_US`: how long its last run() and
+            putting that frame on the screen took
+          - STM32H750 radios (targets tx16smk3, tx15, gx15, gx10, t15pro, t15h7, t18h7, t22,
+            pa01, st16, c14, h17, v12, v15): the Lua interpreter and the drawing code behind
+            it run from ITCM instead of from SDRAM through the instruction cache
+          - HelloRadioSky V12 and Flysky PA01 (SPI screens): frames go to the display in the
+            background (started at the display's vertical blank); the PA01 is untested so far
+          - V12: the DMA reads two pixels at a time, so a frame goes out in 13 ms,
+            within one refresh of the V12's 74 Hz panel: Lua tools reach 50 fps (before, every
+            frame took two refreshes: 37-42 fps). V12 and PA01: no more transfers dropped a few
+            times a second (a clock read with interrupts off looked like a timeout)
+          - a fix for #7939 (in 3.0.0-rc1: the timer widget's minus sign):
+            at power-up or after a model change, a band of old pixels could cut through a
+            widget's text until it next changed
+          - firmware for the RadioMaster GX10 and the Jumper T18 H7 too, untested so far
+
+          With no tool open the radio runs like stock 3.0.0-rc1 (the V12's and PA01's background
+          display transfer is always on). SYS > Version shows `-fastlua`.
+          EOF
+          printf '\n**Commit:** %s\n**Built:** %s\n\nThese are test builds of a development branch on a release candidate: back up your SD card first.\n\nfast-lua is my fork of EdgeTX, and EdgeTX itself takes donations on Open Collective: https://opencollective.com/edgetx. If you like it, you can buy me a coffee on Ko-fi: https://ko-fi.com/juricabi\n' \
+            "$GITHUB_SHA" "$build_date" >> notes.md
+          if gh release view fast-lua-3.0-rc1 --repo "$REPO" > /dev/null 2>&1; then
+            gh release upload fast-lua-3.0-rc1 "$release_filename" --clobber --repo "$REPO"
+            for a in $(gh release view fast-lua-3.0-rc1 --repo "$REPO" --json assets --jq '.assets[].name'); do
+              if [ "$a" != "$release_filename" ]; then
+                gh release delete-asset fast-lua-3.0-rc1 "$a" --yes --repo "$REPO"
+              fi
+            done
+            # the tag follows the branch, so the release's source code is this build's
+            gh api -X PATCH "repos/$REPO/git/refs/tags/fast-lua-3.0-rc1" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+            gh release edit fast-lua-3.0-rc1 --prerelease --title "Fast Lua tools (20 ms) on EdgeTX 3.0.0-rc1" \
+              --notes-file notes.md --repo "$REPO"
+          else
+            gh release create fast-lua-3.0-rc1 "$release_filename" --target "$GITHUB_SHA" --prerelease \
+              --title "Fast Lua tools (20 ms) on EdgeTX 3.0.0-rc1" --notes-file notes.md --repo "$REPO"
+          fi

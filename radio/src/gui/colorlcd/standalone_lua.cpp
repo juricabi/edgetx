@@ -22,6 +22,9 @@
 #include "standalone_lua.h"
 
 #include "dma2d.h"
+#include "lcd.h"
+#include "edgetx.h"
+#include "timers_driver.h"
 #include "keys.h"
 #include "lua/lua_event.h"
 #include "view_main.h"
@@ -124,6 +127,121 @@ void luaExecStandalone(const char * filename)
 // singleton instance
 StandaloneLuaWindow* StandaloneLuaWindow::_instance;
 
+// StickTime build: tells the UI task to run its loop faster while a Lua tool is open
+bool standaloneLuaActive() { return StandaloneLuaWindow::instance() != nullptr; }
+
+// StickTime build: how long the tool's last run() took, and how long putting that frame on
+// the screen took (waiting for the display, then LVGL drawing it, or handing the frame to the
+// display), in microseconds. The tool reads them as the globals TOOL_RUN_US and TOOL_SHOW_US.
+static uint32_t toolRunUs = 0, toolShowUs = 0;
+
+// a whole frame, rounded up to 64 bytes (the frames start on 64 byte boundaries)
+static constexpr size_t FRAME_STRIDE =
+    ((size_t)LCD_W * LCD_H * sizeof(uint16_t) + 63) & ~(size_t)63;
+
+void StandaloneLuaWindow::frameStart()
+{
+  // the tool draws into a frame that is neither on the display nor on its way there
+  uint16_t* f = frames[frameNext];
+  lcdBuffer->setData(f);
+  if (frameCanvas) lv_canvas_set_buffer(frameCanvas, f, LCD_W, LCD_H, LV_IMG_CF_TRUE_COLOR);
+  luaLcdKeepFrame = frameShown;
+  luaLcdDrawn = false;
+}
+
+void StandaloneLuaWindow::endDirectFrames()
+{
+  if (!framesDirect) return;
+  framesDirect = false;
+  lv_disp_enable_invalidation(lv_disp_get_default(), true);
+  // LVGL's frame buffers hold an old picture: the whole screen is drawn again
+  lv_obj_invalidate(lv_scr_act());
+  lv_obj_invalidate(lv_layer_top());
+}
+
+// anything EdgeTX shows over the tool: a dialog (a layer of its own), a message bubble (LVGL's
+// top layer), or a window put over it (the power off screen)
+bool StandaloneLuaWindow::othersOnTop()
+{
+  if (scriptDisabled || Window::topWindow() != this || !lvobj) return true;
+  if (lv_obj_get_child_cnt(lv_layer_top()) > 0) return true;
+  // LVGL objects the tool made on its own window (lvgl.* without useLvgl), next to the canvas
+  for (uint32_t i = 0, n = lv_obj_get_child_cnt(lvobj); i < n; i++) {
+    lv_obj_t* c = lv_obj_get_child(lvobj, i);
+    if (c != frameCanvas && !lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) return true;
+  }
+  lv_obj_t* parent = lv_obj_get_parent(lvobj);
+  if (!parent) return false;
+  for (int32_t i = (int32_t)lv_obj_get_child_cnt(parent) - 1; i >= 0; i--) {
+    lv_obj_t* c = lv_obj_get_child(parent, i);
+    if (c == lvobj) return false;
+    if (!lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) return true;
+  }
+  return false;
+}
+
+void StandaloneLuaWindow::checkDirectFrames()
+{
+  if (framesDirect && othersOnTop()) {
+    // between frames: the one being drawn next holds an older picture
+    lcdBuffer->setData(frameShown);
+    if (frameCanvas)
+      lv_canvas_set_buffer(frameCanvas, frameShown, LCD_W, LCD_H, LV_IMG_CF_TRUE_COLOR);
+    endDirectFrames();
+  }
+}
+
+// StickTime build: called whenever the UI runs (MainWindow::run(): the UI loop, the power off
+// screen, dialogs that wait for an answer). EdgeTX may show something over a tool whose frames
+// are on the display, and then not run the tool at all (a dialog is the window it runs)
+void standaloneLuaCheckDirect()
+{
+  auto w = StandaloneLuaWindow::instance();
+  if (w) w->checkDirectFrames();
+}
+
+void StandaloneLuaWindow::frameShow()
+{
+  bool drawn = luaLcdDrawn;
+  luaLcdKeepFrame = nullptr;
+  luaLcdDrawn = true;
+
+  // straight to the display, unless EdgeTX shows something over the tool
+  bool direct = !othersOnTop();
+
+  if (!drawn) {
+    // nothing drawn: the last frame stays (this one holds an older picture)
+    if (direct && framesDirect) return;
+    endDirectFrames();
+    lcdBuffer->setData(frameShown);
+    if (frameCanvas)
+      lv_canvas_set_buffer(frameCanvas, frameShown, LCD_W, LCD_H, LV_IMG_CF_TRUE_COLOR);
+    invalidate();
+    lv_refr_now(nullptr);
+    return;
+  }
+
+  uint16_t* f = frames[frameNext];
+  if (direct) {
+    if (!framesDirect) {
+      // LVGL leaves the screen alone while the tool's frames are on it: nothing it has to
+      // draw again (LVGL's refresh only draws what was invalidated, and any invalidation
+      // would also restart it; the canvas is invalidated by every text the tool draws)
+      lv_disp_t* disp = lv_disp_get_default();
+      _lv_inv_area(disp, nullptr);
+      lv_disp_enable_invalidation(disp, false);
+      framesDirect = true;
+    }
+    lcdDirectFrameShow(f);
+  } else {
+    endDirectFrames();
+    invalidate();
+    lv_refr_now(nullptr);
+  }
+  frameShown = f;
+  frameNext = (frameNext + 1) % 3;
+}
+
 StandaloneLuaWindow::StandaloneLuaWindow(bool useLvgl, int initFn, int runFn) :
     Window(MainWindow::instance(), {0, 0, LCD_W, LCD_H}),
     useLvgl(useLvgl), initFunction(initFn), runFunction(runFn)
@@ -151,8 +269,22 @@ StandaloneLuaWindow::StandaloneLuaWindow(bool useLvgl, int initFn, int runFn) :
     lv_obj_set_style_pad_top(lbl, (LCD_H - EdgeTxStyles::STD_FONT_HEIGHT) / 2, LV_PART_MAIN);
     lv_label_set_text(lbl, STR_LOADING);
   } else {
-    lcdBuffer = new BitmapBuffer(BMP_RGB565, LCD_W, LCD_H);
-    lcdBuffer->addCanvas(this);
+    // three frames instead of one: only where at least 1 MB stays free (the H750 radios with
+    // 8 MB of SDRAM have 2-3 MB of heap)
+    if (lcdDirectFramesSupported() &&
+        availableMemory() > 3 * FRAME_STRIDE + 64 + 1024 * 1024) {
+      framesMem = malloc(3 * FRAME_STRIDE + 64);
+      if (framesMem) {
+        auto p = (uint8_t*)(((uintptr_t)framesMem + 63) & ~(uintptr_t)63);
+        for (int i = 0; i < 3; i++) frames[i] = (uint16_t*)(p + i * FRAME_STRIDE);
+        frameShown = frames[0];
+        frameNext = 1;
+      }
+    }
+    lcdBuffer = framesMem ? new BitmapBuffer(BMP_RGB565, LCD_W, LCD_H, frames[0])
+                          : new BitmapBuffer(BMP_RGB565, LCD_W, LCD_H);
+    frameCanvas = lcdBuffer->addCanvas(this);
+    lcdBuffer->setFastDraw(true);
 
     lcdBuffer->clear();
     lcdBuffer->drawText(LCD_W / 2, LCD_H / 2 - EdgeTxStyles::STD_FONT_HEIGHT, STR_LOADING,
@@ -180,6 +312,16 @@ StandaloneLuaWindow::StandaloneLuaWindow(bool useLvgl, int initFn, int runFn) :
     // In case keyboard was open when window closed
     Keyboard::hideKeyboard();
 
+    if (framesMem) {
+      // the display back on LVGL's frame buffers before the tool's frames go
+      endDirectFrames();
+      if (frameCanvas) lv_obj_add_flag(frameCanvas, LV_OBJ_FLAG_HIDDEN);
+      lv_refr_now(nullptr);
+      lcdDirectFrameWait();
+      luaLcdKeepFrame = nullptr;
+      luaLcdDrawn = true;
+    }
+
     luaL_unref(lsStandalone, LUA_REGISTRYINDEX, initFunction);
     luaL_unref(lsStandalone, LUA_REGISTRYINDEX, runFunction);
     luaLcdBuffer = nullptr;
@@ -188,6 +330,8 @@ StandaloneLuaWindow::StandaloneLuaWindow(bool useLvgl, int initFn, int runFn) :
 
     if (lcdBuffer) delete lcdBuffer;
     lcdBuffer = nullptr;
+    if (framesMem) free(framesMem);
+    framesMem = nullptr;
 
     luaScriptManager = nullptr;
 
@@ -242,6 +386,12 @@ void StandaloneLuaWindow::checkEvents()
     closeWindow();
   } else {
     if (runFunction != LUA_REFNIL) {
+      lua_pushinteger(lsStandalone, toolRunUs);
+      lua_setglobal(lsStandalone, "TOOL_RUN_US");
+      lua_pushinteger(lsStandalone, toolShowUs);
+      lua_setglobal(lsStandalone, "TOOL_SHOW_US");
+      uint32_t t0 = timersGetUsTick();
+      if (framesMem && !useLvglLayout()) frameStart();
       lua_rawgeti(lsStandalone, LUA_REGISTRYINDEX, runFunction);
 
       lua_pushunsigned(lsStandalone, evt.event);
@@ -274,7 +424,16 @@ void StandaloneLuaWindow::checkEvents()
               }
               UNPROTECT_LUA();
             } else {
-              invalidate();
+              // StickTime build: show the frame now, not at the next UI cycle
+              uint32_t t1 = timersGetUsTick();
+              if (framesMem) {
+                frameShow();
+              } else {
+                invalidate();
+                lv_refr_now(nullptr);
+              }
+              toolRunUs = t1 - t0;
+              toolShowUs = timersGetUsTick() - t1;
             }
           }
         } else if (lua_isstring(lsStandalone, -1)) {
@@ -285,6 +444,10 @@ void StandaloneLuaWindow::checkEvents()
           lua_settop(lsStandalone, 0);
           closeWindow();
           luaExecStandalone(nextScript);
+        } else if (framesMem && !useLvglLayout()) {
+          // StickTime build: a run() that returns no number (nil) goes on, and so does its frame
+          lua_pop(lsStandalone, 1);
+          frameShow();
         }
       }
     }
@@ -328,6 +491,9 @@ bool StandaloneLuaWindow::displayPopup(event_t event, uint8_t type,
 {
   if (useLvgl) return true;
 
+  // over the last frame (see luaLcdKeepFrame)
+  luaLcdTouch();
+
   // transparent background
   lcdBuffer->drawFilledRect(0, 0, LCD_W, LCD_H, SOLID, COLOR_THEME_PRIMARY1,
                             OPACITY(5));
@@ -349,7 +515,11 @@ bool StandaloneLuaWindow::displayPopup(event_t event, uint8_t type,
 void StandaloneLuaWindow::clear()
 {
   clearRefs(lsStandalone);
+  // the canvas would go with the window's other LVGL objects: out first, then back
+  if (lcdBuffer) lcdBuffer->removeCanvas();
+  frameCanvas = nullptr;
   Window::clear();
+  if (lcdBuffer) frameCanvas = lcdBuffer->addCanvas(this);
 }
 
 void StandaloneLuaWindow::luaShowError()
@@ -366,6 +536,15 @@ void StandaloneLuaWindow::showError(bool firstCall, const char* title, const cha
   if (runFunction != LUA_REFNIL) luaL_unref(lsStandalone, LUA_REGISTRYINDEX, runFunction);
   runFunction = LUA_REFNIL;
   scriptDisabled = true;
+  if (framesMem) {
+    // LVGL shows the error, over the last finished frame
+    endDirectFrames();
+    luaLcdKeepFrame = nullptr;
+    luaLcdDrawn = true;
+    lcdBuffer->setData(frameShown);
+    if (frameCanvas)
+      lv_canvas_set_buffer(frameCanvas, frameShown, LCD_W, LCD_H, LV_IMG_CF_TRUE_COLOR);
+  }
   if (!errorModal) {
     lv_obj_set_scroll_dir(lvobj, LV_DIR_NONE);
     errorModal = lv_obj_create(lvobj);

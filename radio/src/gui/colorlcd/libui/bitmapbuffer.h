@@ -42,6 +42,14 @@ constexpr uint8_t STASHED = 0x33;
 
 enum BitmapFormats { BMP_INVALID = -1, BMP_RGB565 = 0, BMP_ARGB4444 };
 
+// StickTime build: with LUA_FAST_CODE_ITCM the drawing primitives behind the Lua lcd
+// functions run from ITCM, next to the Lua interpreter (see LUAI_FASTCODE in luaconf.h)
+#if defined(LUA_FAST_CODE_ITCM) && defined(__arm__) && !defined(SIMU) && !defined(BOOT)
+#define BMP_FASTCODE __attribute__((section(".iram")))
+#else
+#define BMP_FASTCODE
+#endif
+
 class BitmapBuffer
 {
  public:
@@ -51,6 +59,11 @@ class BitmapBuffer
   ~BitmapBuffer();
 
   void setDrawCtx(lv_draw_ctx_t* ctx) { draw_ctx = ctx; }
+
+  // Lua tools (StandaloneLuaWindow): solid, opaque lines and rectangles go straight into
+  // the pixels instead of through one LVGL canvas call each (which sets up a whole draw
+  // context per call: per row of a filled triangle). The window invalidates itself.
+  void setFastDraw(bool on) { fastDraw = on; }
 
   void setData(uint16_t* d);
 
@@ -255,4 +268,8 @@ class BitmapBuffer
   lv_obj_t* canvas = nullptr;
 #endif
   lv_draw_ctx_t* draw_ctx = nullptr;
+  bool fastDraw = false;
+  void fastFill(coord_t x, coord_t y, coord_t w, coord_t h, pixel_t color);
+  // fast fills from this size on go through DMA2D
+  static constexpr int FAST_FILL_DMA_PIXELS = 4096;
 };

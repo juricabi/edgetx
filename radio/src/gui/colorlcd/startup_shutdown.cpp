@@ -209,6 +209,12 @@ void drawSleepBitmap()
 
   shutdownIcon();
 
+#if defined(LUA)
+  // StickTime build: over a Lua tool whose frames are on the display
+  extern void standaloneLuaCheckDirect();
+  standaloneLuaCheckDirect();
+#endif
+
   // Force screen refresh
   lv_refr_now(nullptr);
 }

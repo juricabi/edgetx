@@ -56,12 +56,10 @@ void lcdSetFlushCb(void (*cb)(lv_disp_drv_t*, uint16_t*, const rect_t&))
   lcd_flush_cb = cb;
 }
 
-#if defined(SIMU)
-// Only used in simulator to prevent lock up when closing simulator
-// TODO: find a better way to handle this
+// Simulator: prevents a lock up when closing it. Radios whose driver sends frames in the
+// background: services the transfer while LVGL waits for it.
 static void (*lcd_wait_cb)(lv_disp_drv_t*) = nullptr;
 void lcdSetWaitCb(void (*cb)(lv_disp_drv_t*)) { lcd_wait_cb = cb; }
-#endif
 
 extern "C" void lcdFlushed()
 {
@@ -69,6 +67,44 @@ extern "C" void lcdFlushed()
 }
 
 void lcdRefresh() {}
+
+static void (*lcd_direct_cb)(uint16_t* frame) = nullptr;
+void lcdSetDirectFrameCb(void (*cb)(uint16_t* frame)) { lcd_direct_cb = cb; }
+
+bool lcdDirectFramesSupported()
+{
+  if (disp_drv.direct_mode) return lcd_flush_cb != nullptr;
+  return lcd_direct_cb != nullptr;
+}
+
+void lcdDirectFrameWait()
+{
+  // as LVGL waits for a flush (lv_refr.c)
+  while (disp_drv.draw_buf && disp_drv.draw_buf->flushing) {
+    if (disp_drv.wait_cb) disp_drv.wait_cb(&disp_drv);
+  }
+}
+
+void lcdDirectFrameShow(uint16_t* frame)
+{
+  lcdDirectFrameWait();
+#if defined(LTDC) && !defined(SIMU)
+  // and the last frame buffer swap has happened: the LTDC reloads its registers at the vertical
+  // blank, while drivers report a flush done at a line interrupt that can come a little before
+  // it. Then the buffer shown before is off the display (the tool draws its next frame into it,
+  // a turned-around screen's driver writes its back buffer). Bounded; radios without an LTDC
+  // (SPI screens) never set the bit.
+  for (uint32_t n = 0; (LTDC->SRCR & LTDC_SRCR_VBR) && n < 4000000; n++) {
+  }
+#endif
+  // a flush as LVGL starts one: done when the driver calls lcdFlushed()
+  disp_drv.draw_buf->flushing = 1;
+  disp_drv.draw_buf->flushing_last = 1;
+  if (disp_drv.direct_mode)
+    lcd_flush_cb(&disp_drv, frame, rect_t{0, 0, LCD_W, LCD_H});
+  else
+    lcd_direct_cb(frame);
+}
 
 static void flushLcd(lv_disp_drv_t* disp_drv, const lv_area_t* area,
                      lv_color_t* color_p)
@@ -171,9 +207,7 @@ static void init_lvgl_disp_drv()
   disp_drv.draw_buf = &disp_buf; /*Set an initialized buffer*/
   disp_drv.flush_cb = flushLcd;  /*Set a flush callback to draw to the display*/
   disp_drv.monitor_cb = perfMonitorCb;
-#if defined(SIMU)
   disp_drv.wait_cb = lcd_wait_cb; /*Set a wait callback*/
-#endif
 
   disp_drv.hor_res = LCD_W; /*Set the horizontal resolution in pixels*/
   disp_drv.ver_res = LCD_H; /*Set the vertical resolution in pixels*/

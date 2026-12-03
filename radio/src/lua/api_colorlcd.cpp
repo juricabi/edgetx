@@ -32,10 +32,32 @@
 #include "lua_widget.h"
 #include "api_colorlcd.h"
 #include "lib_file.h"
+#if !defined(SIMU)
+#include "dma2d.h"
+#endif
 
 #define BITMAP_METATABLE "BITMAP*"
 
 BitmapBuffer* luaLcdBuffer  = nullptr;
+
+uint16_t* luaLcdKeepFrame = nullptr;
+bool luaLcdDrawn = true;
+
+void luaLcdFirstDraw(bool clears)
+{
+  luaLcdDrawn = true;
+  uint16_t* keep = luaLcdKeepFrame;
+  luaLcdKeepFrame = nullptr;
+  if (!keep || clears || !luaLcdBuffer) return;
+  uint16_t* data = luaLcdBuffer->getData();
+  if (data == keep) return;
+#if !defined(SIMU)
+  DMACopyBitmap(data, LCD_W, LCD_H, 0, 0, keep, LCD_W, LCD_H, 0, 0, LCD_W, LCD_H);
+  DMAWaitAndSyncCache();
+#else
+  memcpy(data, keep, luaLcdBuffer->getDataSize());
+#endif
+}
 
 /*luadoc
 @function lcd.refresh()
@@ -64,9 +86,10 @@ Clear the LCD screen
 
 @status current Introduced in 2.0.0, `color` parameter introduced in 2.2.0 RC12
 */
-static int luaLcdClear(lua_State * L)
+LUAI_FASTCODE static int luaLcdClear(lua_State * L)
 {
   if (luaLcdAllowed && luaLcdBuffer) {
+    luaLcdTouch(true);      // the whole frame is drawn again: no need for the last one
     LcdFlags flags = luaL_optinteger(L, 1, COLOR2FLAGS(COLOR_THEME_SECONDARY3_INDEX));
     flags = colorToRGB(flags);
     luaLcdBuffer->clear(flags);
@@ -107,10 +130,11 @@ bottom line is 63. Drawing on an existing black pixel produces white pixel (TODO
 
 @status current Introduced in 2.0.0
 */
-static int luaLcdDrawPoint(lua_State *L)
+LUAI_FASTCODE static int luaLcdDrawPoint(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -141,10 +165,11 @@ whole line will not be drawn (starting from OpenTX 2.1.5)
 
 @status current Introduced in 2.0.0, flags introduced in 2.3.6
 */
-static int luaLcdDrawLine(lua_State *L)
+LUAI_FASTCODE static int luaLcdDrawLine(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x1 = luaL_checkinteger(L, 1);
   coord_t y1 = luaL_checkinteger(L, 2);
@@ -177,6 +202,7 @@ static void drawString(lua_State *L, const char * s, LcdFlags flags)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -292,6 +318,7 @@ static int luaLcdDrawTextLines(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -406,6 +433,7 @@ static int luaLcdDrawChannel(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -447,6 +475,7 @@ static int luaLcdDrawSwitch(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -475,6 +504,7 @@ static int luaLcdDrawSource(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -691,6 +721,7 @@ static int luaLcdDrawBitmap(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   const BitmapBuffer * b = checkBitmap(L, 1);
 
@@ -729,6 +760,7 @@ static int luaLcdDrawBitmapPattern(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   const char* m = luaL_checkstring(L, 1);
 
@@ -766,6 +798,7 @@ static int luaLcdDrawBitmapPatternPie(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   const char* m = luaL_checkstring(L, 1);
 
@@ -801,9 +834,10 @@ Draw a rectangle from top left corner (x,y) of specified width and height
 
 @status current Introduced in 2.0.0, changed in 2.2.0
 */
-static int luaLcdDrawRectangle(lua_State *L)
+LUAI_FASTCODE static int luaLcdDrawRectangle(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer) return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -837,10 +871,11 @@ Draw a solid rectangle from top left corner (x,y) of specified width and height
 
 @status current Introduced in 2.0.0
 */
-static int luaLcdDrawFilledRectangle(lua_State *L)
+LUAI_FASTCODE static int luaLcdDrawFilledRectangle(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -878,6 +913,7 @@ static int luaLcdInvertRect(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -915,6 +951,7 @@ static int luaLcdDrawGauge(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   int x = luaL_checkinteger(L, 1);
   int y = luaL_checkinteger(L, 2);
@@ -1037,6 +1074,7 @@ static int luaLcdDrawCircle(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x = luaL_checkinteger(L, 1);
   coord_t y = luaL_checkinteger(L, 2);
@@ -1068,6 +1106,7 @@ static int luaLcdDrawFilledCircle(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x = luaL_checkinteger(L, 1);
   coord_t y = luaL_checkinteger(L, 2);
@@ -1097,6 +1136,7 @@ static int luaLcdDrawTriangle(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x1 = luaL_checkinteger(L, 1);
   coord_t y1 = luaL_checkinteger(L, 2);
@@ -1127,10 +1167,11 @@ Draw a filled triangle
 
 @status current Introduced in 2.4.0
 */
-static int luaLcdDrawFilledTriangle(lua_State *L)
+LUAI_FASTCODE static int luaLcdDrawFilledTriangle(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x1 = luaL_checkinteger(L, 1);
   coord_t y1 = luaL_checkinteger(L, 2);
@@ -1167,6 +1208,7 @@ static int luaLcdDrawArc(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x = luaL_checkinteger(L, 1);
   coord_t y = luaL_checkinteger(L, 2);
@@ -1203,6 +1245,7 @@ static int luaLcdDrawPie(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x = luaL_checkinteger(L, 1);
   coord_t y = luaL_checkinteger(L, 2);
@@ -1239,6 +1282,7 @@ static int luaLcdDrawAnnulus(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x = luaL_checkinteger(L, 1);
   coord_t y = luaL_checkinteger(L, 2);
@@ -1275,6 +1319,7 @@ static int luaLcdDrawLineWithClipping(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   coord_t x1 = luaL_checkinteger(L, 1);
   coord_t y1 = luaL_checkinteger(L, 2);
@@ -1385,6 +1430,7 @@ static int luaLcdDrawHudRectangle(lua_State *L)
 {
   if (!luaLcdAllowed || !luaLcdBuffer)
     return 0;
+  luaLcdTouch();
 
   float pitch = luaL_checknumber(L, 1);
   float roll = luaL_checknumber(L, 2);

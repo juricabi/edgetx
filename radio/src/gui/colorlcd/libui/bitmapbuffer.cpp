@@ -108,7 +108,7 @@ void BitmapBuffer::setData(uint16_t *d)
   }
 }
 
-void BitmapBuffer::clear(LcdFlags flags)
+BMP_FASTCODE void BitmapBuffer::clear(LcdFlags flags)
 {
   drawSolidFilledRect(0, 0, _width - offsetX, _height - offsetY, flags);
 }
@@ -139,7 +139,7 @@ void BitmapBuffer::getClippingRect(coord_t &xmin, coord_t &xmax, coord_t &ymin,
   ymax = this->ymax;
 }
 
-bool BitmapBuffer::applyClippingRect(coord_t& x, coord_t& y, coord_t& w,
+BMP_FASTCODE bool BitmapBuffer::applyClippingRect(coord_t& x, coord_t& y, coord_t& w,
                                      coord_t& h) const
 {
   if (h < 0) {
@@ -235,11 +235,7 @@ void BitmapBuffer::drawBitmap(coord_t x, coord_t y, const BitmapBuffer *bmp,
       DMACopyBitmap(data, _width, _height, x, y, bmp->getData(), bmpw, bmph,
                     srcx, srcy, srcw, srch);
     }
-    DMAWait();
-
-#if __CORTEX_M >= 0x07
-    SCB_CleanInvalidateDCache();
-#endif
+    DMAWaitAndSyncCache();
   } else {
     int scaledw = srcw * scale;
     int scaledh = srch * scale;
@@ -307,7 +303,7 @@ void BitmapBuffer::drawAlphaPixel(pixel_t *p, uint8_t opacity, uint16_t color)
   }
 }
 
-void BitmapBuffer::drawHorizontalLine(coord_t x, coord_t y, coord_t w,
+BMP_FASTCODE void BitmapBuffer::drawHorizontalLine(coord_t x, coord_t y, coord_t w,
                                       uint8_t pat, LcdFlags flags,
                                       uint8_t opacity)
 {
@@ -321,11 +317,61 @@ void BitmapBuffer::drawHorizontalLine(coord_t x, coord_t y, coord_t w,
   drawHorizontalLineAbs(x, y, w, pat, flags, opacity);
 }
 
-void BitmapBuffer::drawHorizontalLineAbs(coord_t x, coord_t y, coord_t w,
+// x, y, w, h are absolute and already clipped. Writes two pixels per store.
+BMP_FASTCODE void BitmapBuffer::fastFill(coord_t x, coord_t y, coord_t w, coord_t h,
+                            pixel_t color)
+{
+  typedef uint32_t __attribute__((may_alias)) pixel_pair_t;
+  if (w <= 0 || h <= 0 || !data) return;
+#if !defined(SIMU) && !defined(BOOT)
+  // large fills (lcd.clear(), a sky): DMA2D writes them straight to memory, the CPU's stores
+  // read every line into the data cache first on H7 radios (and the frames are in SDRAM)
+  if (w * h >= FAST_FILL_DMA_PIXELS && x >= 0 && y >= 0 && x + w <= _width &&
+      y + h <= _height) {
+    DMAFillRect(data, _width, _height, x, y, w, h, color);
+    DMAWaitAndSyncCache();
+    return;
+  }
+#endif
+  DMAWaitAndSyncCache();
+  if (w == 1) {
+    // one column (a vertical line, the side of a 1-pixel rectangle): when its first and
+    // last row are in the buffer, so is every row between: step a pointer down the rows
+    // with no check per row. Otherwise the loop below draws it row by row, as before.
+    pixel_t* p = getPixelPtrAbs(x, y);
+    if (p >= data && p + (h - 1) * _width < data_end) {
+      for (coord_t j = 0; j < h; j++) {
+        *p = color;
+        p += _width;
+      }
+      return;
+    }
+  }
+  const pixel_pair_t pair = color | ((uint32_t)color << 16);
+  for (coord_t j = 0; j < h; j++) {
+    pixel_t* p = getPixelPtrAbs(x, y + j);
+    if (p < data || p + w > data_end) return;
+    coord_t n = w;
+    if ((uintptr_t)p & 2) {
+      *p++ = color;
+      n--;
+    }
+    pixel_pair_t* q = (pixel_pair_t*)p;
+    for (; n >= 2; n -= 2) *q++ = pair;
+    if (n) *(pixel_t*)q = color;
+  }
+}
+
+BMP_FASTCODE void BitmapBuffer::drawHorizontalLineAbs(coord_t x, coord_t y, coord_t w,
                                          uint8_t pat, LcdFlags flags,
                                          uint8_t opacity)
 {
   if (opacity == OPACITY_MAX) return;
+
+  if (fastDraw && !draw_ctx && pat == SOLID && opacity == 0) {
+    fastFill(x, y, w, 1, COLOR_VAL(flags));
+    return;
+  }
 
   if (draw_ctx) {
     x += draw_ctx->buf_area->x1;
@@ -360,7 +406,7 @@ void BitmapBuffer::drawHorizontalLineAbs(coord_t x, coord_t y, coord_t w,
 #endif
 }
 
-void BitmapBuffer::drawVerticalLine(coord_t x, coord_t y, coord_t h,
+BMP_FASTCODE void BitmapBuffer::drawVerticalLine(coord_t x, coord_t y, coord_t h,
                                     uint8_t pat, LcdFlags flags,
                                     uint8_t opacity)
 {
@@ -370,6 +416,11 @@ void BitmapBuffer::drawVerticalLine(coord_t x, coord_t y, coord_t h,
 
   coord_t w = 1;
   if (!applyClippingRect(x, y, w, h)) return;
+
+  if (fastDraw && !draw_ctx && pat == SOLID && opacity == 0) {
+    fastFill(x, y, 1, h, COLOR_VAL(flags));
+    return;
+  }
 
   if (draw_ctx) {
     x += draw_ctx->buf_area->x1;
@@ -404,7 +455,7 @@ void BitmapBuffer::drawVerticalLine(coord_t x, coord_t y, coord_t h,
 #endif
 }
 
-void BitmapBuffer::drawRect(coord_t x, coord_t y, coord_t w, coord_t h,
+BMP_FASTCODE void BitmapBuffer::drawRect(coord_t x, coord_t y, coord_t w, coord_t h,
                             uint8_t thickness, uint8_t pat, LcdFlags flags,
                             uint8_t opacity)
 {
@@ -414,19 +465,19 @@ void BitmapBuffer::drawRect(coord_t x, coord_t y, coord_t w, coord_t h,
   drawFilledRect(x, y + h - thickness, w, thickness, pat, flags, opacity);
 }
 
-void BitmapBuffer::drawSolidRect(coord_t x, coord_t y, coord_t w, coord_t h,
+BMP_FASTCODE void BitmapBuffer::drawSolidRect(coord_t x, coord_t y, coord_t w, coord_t h,
                                  uint8_t thickness, LcdFlags flags)
 {
   drawRect(x, y, w, h, thickness, SOLID, flags, 0);
 }
 
-void BitmapBuffer::drawSolidFilledRect(coord_t x, coord_t y, coord_t w,
+BMP_FASTCODE void BitmapBuffer::drawSolidFilledRect(coord_t x, coord_t y, coord_t w,
                                        coord_t h, LcdFlags flags)
 {
   drawFilledRect(x, y, w, h, SOLID, flags, 0);
 }
 
-void BitmapBuffer::drawFilledRect(coord_t x, coord_t y, coord_t w, coord_t h,
+BMP_FASTCODE void BitmapBuffer::drawFilledRect(coord_t x, coord_t y, coord_t w, coord_t h,
                                   uint8_t pat, LcdFlags flags, uint8_t opacity)
 {
   if (opacity == OPACITY_MAX) return;
@@ -439,6 +490,11 @@ void BitmapBuffer::drawFilledRect(coord_t x, coord_t y, coord_t w, coord_t h,
     for (coord_t i = y; i < y + h; i++) {
       drawHorizontalLineAbs(x, i, w, pat, flags, opacity);
     }
+    return;
+  }
+
+  if (fastDraw && !draw_ctx && opacity == 0) {
+    fastFill(x, y, w, h, COLOR_VAL(flags));
     return;
   }
 
